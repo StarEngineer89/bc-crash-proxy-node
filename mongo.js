@@ -15,11 +15,13 @@ export async function connectMongo() {
   db = client.db(DB_NAME)
   console.log('🍃 MongoDB connected')
 
-  const games = db.collection('crash_games')
+  return db
+}
+
+export async function ensureGameIndexes(collectionName) {
+  const games = (await connectMongo()).collection(collectionName)
   await games.createIndex({ gameId: -1 }, { unique: true }) // sorting + dedupe
   await games.createIndex({ createdAt: 1 })                 // /by-date queries
-
-  return db
 }
 
 export async function closeMongo() {

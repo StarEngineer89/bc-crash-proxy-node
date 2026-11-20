@@ -1,0 +1,108 @@
+import 'dotenv/config'
+import { openPage, removePopOverlayers } from '../browser.js'
+
+const URL = process.env.CRASHX_URL || 'https://playbc.fun/game/crashx'
+const STRIP = '.min-w-0 > .crashx-light-tile'
+const HASH_HEADER = 'table th:has-text("Hash")'
+
+let page
+
+// The History popup is the only place the hash is shown; keep it open.
+async function openHistoryPopup(p) {
+  await removePopOverlayers(p)
+  if (await p.locator(HASH_HEADER).count()) return
+  await p.click(`${STRIP} .crashx-history-entry`, { timeout: 10000 })
+  await p.locator(HASH_HEADER).first().waitFor({ state: 'visible', timeout: 15000 })
+}
+
+function isReady() {
+  return !!page && !page.isClosed()
+}
+
+async function open() {
+  try { await page?.close() } catch {}
+  page = null
+
+  const p = await openPage(URL, 'CrashX')
+  try {
+    await p.locator(`${STRIP} button[data-round]`).first()
+      .waitFor({ state: 'visible', timeout: 40000 })
+
+    try {
+      await openHistoryPopup(p)
+    } catch (err) {
+      console.warn('CrashX history popup unavailable, hashes will be missing:', err.message)
+    }
+  } catch (err) {
+    await p.close().catch(() => {})
+    throw err
+  }
+
+  page = p
+  console.log('✅ CrashX page ready')
+}
+
+async function extractRows() {
+  return page.evaluate(strip => {
+    const toRate = text => {
+      const t = text.replace(/[,×x\s]/gi, '')
+      if (!/^\d+(?:\.\d+)?$/.test(t)) return null
+      const n = Number(t)
+      return Number.isFinite(n) && n > 0 ? n : null
+    }
+    const byId = new Map()
+
+    // Results strip: <button data-round="58189"> ... <span>15.96×</span>
+    for (const btn of document.querySelectorAll(`${strip} button[data-round]`)) {
+      const id = btn.dataset.round
+      const rate = toRate(btn.querySelector('span.flex-col > span:last-child')?.textContent ?? '')
+      if (!/^\d+$/.test(id) || rate === null) continue
+      byId.set(Number(id), { gameId: Number(id), rate, hash: null })
+    }
+
+    // History popup table: Game ID | Result | Hash
+    for (const tr of document.querySelectorAll('table tbody tr')) {
+      const td = tr.querySelectorAll('td')
+      if (td.length < 3) continue
+      const id = td[0].textContent.trim().replace(/,/g, '')
+      const rate = toRate(td[1].textContent)
+      const hash = td[2].textContent.trim()
+      if (!/^\d+$/.test(id) || rate === null || !/^[0-9a-f]{16,}$/i.test(hash)) continue
+      const prev = byId.get(Number(id))
+      byId.set(Number(id), { gameId: Number(id), rate: prev?.rate ?? rate, hash })
+    }
+
+    return [...byId.values()]
+  }, STRIP)
+}
+
+// Returns rows sorted oldest -> newest. `hash` is null if the popup is closed.
+async function fetchHistory() {
+  if (!isReady()) throw new Error('CrashX page is not available')
+
+  let results = await extractRows()
+
+  if (results.length === 0 || results.some(r => !r.hash)) {
+    try {
+      await openHistoryPopup(page)
+      results = await extractRows()
+    } catch (err) {
+      console.error('CrashX history popup recovery failed:', err.message)
+    }
+  }
+
+  if (results.length === 0) throw new Error('No CrashX results found')
+
+  return results.sort((a, b) => a.gameId - b.gameId)
+}
+
+export default {
+  name: 'crashx',
+  url: URL,
+  collection: 'crashx_games',
+  apiPrefix: '/api/crashx',
+  wsPath: '/crashx',
+  isReady,
+  open,
+  fetchHistory
+}

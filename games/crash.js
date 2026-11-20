@@ -1,47 +1,15 @@
 import 'dotenv/config'
-import { chromium } from 'playwright'
+import { openPage, removePopOverlayers } from '../browser.js'
 
-const TARGET_URL = process.env.TARGET_URL || 'https://bc.fun/game/crash'
+const URL = process.env.TARGET_URL || 'https://bc.fun/game/crash'
 const DEBUG_SHOT_INTERVAL_MS = 5 * 60 * 1000
 
-let browser
-let context
 let page
 let lastDebugShotAt = 0
 
-export async function closeBrowser() {
-  try { await browser?.close() } catch {}
-  browser = context = page = null
-}
-
-async function openHistoryTab() {
-  const historyTab = page.getByText('History', { exact: true }).first()
-  await historyTab.waitFor({ state: 'visible', timeout: 20000 })
-
-  const isSelected = (await historyTab.getAttribute('aria-selected')) === 'true'
-  if (!isSelected) await historyTab.click({ timeout: 10000 })
-
-  // Allow the history content to render.
-  await page.waitForTimeout(3000)
-}
-
-async function removePopOverlayer() {
-  try {
-    const removed = await page.evaluate(() => {
-      const els = document.querySelectorAll('.pop-overlayer')
-      els.forEach(el => el.remove())
-      return els.length
-    })
-    if (removed > 0) console.log(`🧹 Removed ${removed} .pop-overlayer element(s)`)
-  } catch (err) {
-    console.error('Failed to remove .pop-overlayer:', err.message)
-  }
-}
-
-async function preparePage() {
-  await removePopOverlayer()
-
-  await page.addStyleTag({
+async function preparePage(p) {
+  await removePopOverlayers(p)
+  await p.addStyleTag({
     content: `
       .dialog-root, .dialog-title, .header, .footer,
       .chat-room, .announcement, .popup, .modal {
@@ -55,39 +23,36 @@ async function preparePage() {
   })
 }
 
-export async function initBrowser() {
-  await closeBrowser()
+async function openHistoryTab(p) {
+  const historyTab = p.getByText('History', { exact: true }).first()
+  await historyTab.waitFor({ state: 'visible', timeout: 20000 })
 
-  const launchOptions = { headless: true }
-  if (process.env.PROXY_URL) {
-    launchOptions.proxy = {
-      server: process.env.PROXY_URL,
-      username: process.env.PROXY_USERNAME,
-      password: process.env.PROXY_PASSWORD
-    }
-  }
+  const isSelected = (await historyTab.getAttribute('aria-selected')) === 'true'
+  if (!isSelected) await historyTab.click({ timeout: 10000 })
 
-  browser = await chromium.launch(launchOptions)
-  browser.on('disconnected', () => {
-    console.error('Browser disconnected')
-    browser = context = page = null
-  })
-
-  context = await browser.newContext({ viewport: { width: 1400, height: 900 } })
-  page = await context.newPage()
-  page.on('crash', () => console.error('Page crashed'))
-
-  await page.goto(TARGET_URL, { waitUntil: 'domcontentloaded', timeout: 60000 })
-
-  await preparePage()
-  await openHistoryTab()
-
-  console.log('✅ Playwright ready')
+  // Allow the history content to render.
+  await p.waitForTimeout(3000)
 }
 
-export async function restartBrowser() {
-  console.warn('♻️ Restarting browser')
-  await initBrowser()
+function isReady() {
+  return !!page && !page.isClosed()
+}
+
+async function open() {
+  try { await page?.close() } catch {}
+  page = null
+
+  const p = await openPage(URL, 'Crash')
+  try {
+    await preparePage(p)
+    await openHistoryTab(p)
+  } catch (err) {
+    await p.close().catch(() => {})
+    throw err
+  }
+
+  page = p
+  console.log('✅ Crash page ready')
 }
 
 async function extractRows() {
@@ -138,18 +103,16 @@ async function captureDebugInfo() {
 }
 
 // Returns rows sorted oldest -> newest.
-export async function fetchCrashHistory() {
-  if (!page || page.isClosed()) {
-    throw new Error('Browser page is not available')
-  }
+async function fetchHistory() {
+  if (!isReady()) throw new Error('Crash page is not available')
 
   let results = await extractRows()
 
   // History tab may have been lost (reload/navigation) - try to recover once.
   if (results.length === 0) {
     try {
-      await preparePage()
-      await openHistoryTab()
+      await preparePage(page)
+      await openHistoryTab(page)
       results = await extractRows()
     } catch (err) {
       console.error('History tab recovery failed:', err.message)
@@ -163,4 +126,15 @@ export async function fetchCrashHistory() {
   }
 
   return results.sort((a, b) => a.gameId - b.gameId)
+}
+
+export default {
+  name: 'crash',
+  url: URL,
+  collection: 'crash_games',
+  apiPrefix: '/api/games', // kept for existing clients
+  wsPath: '/',             // also receives any unknown WS path
+  isReady,
+  open,
+  fetchHistory
 }

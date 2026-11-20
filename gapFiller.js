@@ -1,6 +1,7 @@
 import 'dotenv/config'
 import { chromium } from 'playwright'
 import { connectMongo } from './mongo.js'
+import crash from './games/crash.js'
 
 const VERIFY_URL =
   process.env.VERIFY_URL || 'https://game-verify.github.io/public/crash.html'
@@ -136,7 +137,7 @@ async function fillGap(page, collection, gap) {
 
 // Returns the number of games inserted.
 export async function checkAndFillGaps() {
-  const collection = (await connectMongo()).collection('crash_games')
+  const collection = (await connectMongo()).collection(crash.collection)
 
   const recent = await collection
     .find({})
