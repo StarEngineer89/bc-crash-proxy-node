@@ -106,19 +106,9 @@ async function captureDebugInfo() {
 async function fetchHistory() {
   if (!isReady()) throw new Error('Crash page is not available')
 
-  let results = await extractRows()
+  const results = await extractRows()
 
-  // History tab may have been lost (reload/navigation) - try to recover once.
-  if (results.length === 0) {
-    try {
-      await preparePage(page)
-      await openHistoryTab(page)
-      results = await extractRows()
-    } catch (err) {
-      console.error('History tab recovery failed:', err.message)
-    }
-  }
-
+  // Recovery (re-selecting the History tab) is done by recover(), outside the poll timeout.
   if (results.length === 0) {
     console.error('No results extracted. Current URL:', page.url())
     await captureDebugInfo()
@@ -126,6 +116,13 @@ async function fetchHistory() {
   }
 
   return results.sort((a, b) => a.gameId - b.gameId)
+}
+
+// Repairs the open tab in place (no navigation): re-hide overlays, re-select History.
+async function recover() {
+  if (!isReady()) throw new Error('Crash page is not available')
+  await preparePage(page)
+  await openHistoryTab(page)
 }
 
 export default {
@@ -136,5 +133,6 @@ export default {
   wsPath: '/',             // also receives any unknown WS path
   isReady,
   open,
+  recover,
   fetchHistory
 }

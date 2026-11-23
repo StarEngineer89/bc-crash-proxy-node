@@ -53,16 +53,23 @@ export async function closeBrowser() {
   try { await b?.close() } catch {}
 }
 
-export async function openPage(url, label) {
-  const page = await (await getContext()).newPage()
-  page.on('crash', () => console.error(`${label} page crashed`))
-  try {
-    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 })
-  } catch (err) {
-    await page.close().catch(() => {})
-    throw err
-  }
-  return page
+// Navigations run one at a time so the games don't open proxy tunnels simultaneously.
+let navQueue = Promise.resolve()
+
+export function openPage(url, label) {
+  const run = navQueue.then(async () => {
+    const page = await (await getContext()).newPage()
+    page.on('crash', () => console.error(`${label} page crashed`))
+    try {
+      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 })
+    } catch (err) {
+      await page.close().catch(() => {})
+      throw err
+    }
+    return page
+  })
+  navQueue = run.catch(() => {})
+  return run
 }
 
 export async function removePopOverlayers(page) {

@@ -14,9 +14,13 @@ const PORT = Number(process.env.PORT) || 3000
 // Polling / watchdog settings
 const POLL_INTERVAL_MS = 2000
 const POLL_TIMEOUT_MS = 15000
-const MAX_FAILURES = 5
-const STALE_AFTER_MS = 2 * 60 * 1000              // no new game for 2 min => stale page
-const SCHEDULED_RESTART_MS = 6 * 60 * 60 * 1000   // periodic browser restart to avoid memory growth
+const RECOVER_TIMEOUT_MS = 45000
+// A loaded page is never reloaded unless it produces no new games for STALE_AFTER_MS.
+// Before that, failures are handled by repairing the tab in place (no navigation).
+const REPAIR_AFTER_FAILURES = 2
+const REPAIR_AFTER_IDLE_MS = 60 * 1000            // no new game for 1 min => try in-place repair
+const STALE_AFTER_MS = 10 * 60 * 1000             // no new game for 10 min => reload
+// Failed opens back off (5s, 10s, 20s ... 5 min) until the page produces new games.
 const RESTART_BACKOFF_START_MS = 5000
 const RESTART_BACKOFF_MAX_MS = 5 * 60 * 1000
 
@@ -104,10 +108,10 @@ server.listen(PORT, () => {
 let shuttingDown = false
 const loops = []
 
-const withTimeout = (promise, ms) => {
+const withTimeout = (promise, ms, label = 'poll') => {
   let timer
   const timeout = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error('poll timeout')), ms)
+    timer = setTimeout(() => reject(new Error(`${label} timeout`)), ms)
   })
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
 }
@@ -116,35 +120,46 @@ function startPollLoop(game, ws) {
   const poll = createPoller(game)
   let failures = 0
   let lastNewGameAt = Date.now()
+  let repairTried = false
   let restartBackoffMs = RESTART_BACKOFF_START_MS
   let nextRestartAllowedAt = 0
   let timer
 
-  // (Re)open the game's tab when it is missing, failing or stale.
-  async function maybeRecover() {
-    const now = Date.now()
-    if (now < nextRestartAllowedAt) return
-
-    const notReady = !game.isReady()
-    const stale = now - lastNewGameAt > STALE_AFTER_MS
-    if (!notReady && failures < MAX_FAILURES && !stale) return
-
-    const reason =
-      notReady ? 'page not open'
-      : failures >= MAX_FAILURES ? 'too many failures'
-      : 'no new games (stale page)'
+  // Last resort: close the tab and navigate again (backs off on repeat).
+  async function reopen(reason) {
+    if (Date.now() < nextRestartAllowedAt) return
     console.warn(`[${game.name}] Opening page: ${reason}`)
 
     try {
       await game.open()
       failures = 0
-      lastNewGameAt = Date.now()
-      restartBackoffMs = RESTART_BACKOFF_START_MS
     } catch (err) {
       console.error(`[${game.name}] Open failed:`, err.message)
-      nextRestartAllowedAt = Date.now() + restartBackoffMs
-      restartBackoffMs = Math.min(restartBackoffMs * 2, RESTART_BACKOFF_MAX_MS)
     }
+    lastNewGameAt = Date.now()
+    repairTried = false
+    nextRestartAllowedAt = Date.now() + restartBackoffMs
+    restartBackoffMs = Math.min(restartBackoffMs * 2, RESTART_BACKOFF_MAX_MS)
+  }
+
+  // Fix the tab without reloading; escalate to reopen() only if that didn't help.
+  async function maybeRecover() {
+    if (!game.isReady()) return reopen('page not open')
+
+    const idleMs = Date.now() - lastNewGameAt
+
+    if (!repairTried && (failures >= REPAIR_AFTER_FAILURES || idleMs > REPAIR_AFTER_IDLE_MS)) {
+      repairTried = true
+      console.warn(`[${game.name}] Repairing page in place (failures=${failures}, idle=${Math.round(idleMs / 1000)}s)`)
+      try {
+        await withTimeout(game.recover(), RECOVER_TIMEOUT_MS, 'repair')
+      } catch (err) {
+        console.error(`[${game.name}] Repair failed:`, err.message)
+      }
+      return
+    }
+
+    if (idleMs > STALE_AFTER_MS) return reopen('no new games for 10 min (stale page)')
   }
 
   async function tick() {
@@ -156,6 +171,10 @@ function startPollLoop(game, ws) {
           poll(() => {
             lastNewGameAt = Date.now()
             hasNew = true
+            // The page is healthy again: allow future repairs and fast reloads.
+            repairTried = false
+            restartBackoffMs = RESTART_BACKOFF_START_MS
+            nextRestartAllowedAt = 0
           }),
           POLL_TIMEOUT_MS
         )
@@ -180,12 +199,6 @@ function startPollLoop(game, ws) {
 
 for (const game of games) loops.push(startPollLoop(game, wsByPath[game.wsPath]))
 
-// Closing the browser closes every tab; each loop reopens its page on the next tick.
-const restartTimer = setInterval(() => {
-  console.warn('♻️ Scheduled browser restart')
-  closeBrowser()
-}, SCHEDULED_RESTART_MS)
-
 //-------------------------------------------------
 // Graceful shutdown
 //-------------------------------------------------
@@ -196,7 +209,6 @@ async function shutdown(signal) {
   console.log(`${signal} received, shutting down...`)
 
   loops.forEach(loop => loop.stop())
-  clearInterval(restartTimer)
   Object.values(wsByPath).forEach(wss => wss.close())
   server.close()
   await closeBrowser()

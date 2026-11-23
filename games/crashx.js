@@ -5,7 +5,10 @@ const URL = process.env.CRASHX_URL || 'https://playbc.fun/game/crashx'
 const STRIP = '.min-w-0 > .crashx-light-tile'
 const HASH_HEADER = 'table th:has-text("Hash")'
 
+const POPUP_RETRY_MS = 30 * 1000
+
 let page
+let lastPopupAttemptAt = 0
 
 // The History popup is the only place the hash is shown; keep it open.
 async function openHistoryPopup(p) {
@@ -82,7 +85,11 @@ async function fetchHistory() {
 
   let results = await extractRows()
 
-  if (results.length === 0 || results.some(r => !r.hash)) {
+  // Hashes missing => popup probably closed. Re-open it, at most every POPUP_RETRY_MS,
+  // so a stuck popup can't eat the poll timeout on every tick.
+  if (results.length > 0 && results.some(r => !r.hash) &&
+      Date.now() - lastPopupAttemptAt > POPUP_RETRY_MS) {
+    lastPopupAttemptAt = Date.now()
     try {
       await openHistoryPopup(page)
       results = await extractRows()
@@ -96,6 +103,16 @@ async function fetchHistory() {
   return results.sort((a, b) => a.gameId - b.gameId)
 }
 
+// Repairs the open tab in place (no navigation): wait for the strip, re-open the popup.
+async function recover() {
+  if (!isReady()) throw new Error('CrashX page is not available')
+  await removePopOverlayers(page)
+  await page.locator(`${STRIP} button[data-round]`).first()
+    .waitFor({ state: 'visible', timeout: 20000 })
+  lastPopupAttemptAt = Date.now()
+  await openHistoryPopup(page)
+}
+
 export default {
   name: 'crashx',
   url: URL,
@@ -104,5 +121,6 @@ export default {
   wsPath: '/crashx',
   isReady,
   open,
+  recover,
   fetchHistory
 }
