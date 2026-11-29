@@ -18,6 +18,28 @@ function launchOptions() {
   return options
 }
 
+// The scrapers only read text, so anything visual or third-party is wasted proxy traffic.
+// CrashX alone streams ~8 GB/day of 200-500 KB player avatars if images are allowed.
+// (Note: routing disables Playwright's HTTP cache; that only costs extra on a reopen.)
+const BLOCKED_TYPES = new Set(['image', 'media', 'font'])
+const BLOCKED_HOSTS = [
+  'hcaptcha.com', 'googletagmanager.com', 'google-analytics.com', 'analytics.google.com',
+  'doubleclick.net', 'google.com', 'google.fi', 'cloudflareinsights.com', 'sentry.io',
+  'intercom.io', 'ensighten.com', 'mediamathrdrt.com', 'prdredir.com', 'athena-tech.eu',
+  'rtgio.co', 'wewomedia.com', 'rtmark.net', 'lnearn.com', 'adssistem.com', 'shop-cart.app',
+  'sptpub.com', 'anjcdn.org', 'anjouangaming.org', 'gamecheck.cloud'
+]
+
+function blockUnneeded(route) {
+  const req = route.request()
+  if (BLOCKED_TYPES.has(req.resourceType())) return route.abort()
+
+  const { hostname } = new URL(req.url())
+  if (BLOCKED_HOSTS.some(h => hostname === h || hostname.endsWith('.' + h))) return route.abort()
+
+  return route.continue()
+}
+
 async function launch() {
   const b = await chromium.launch(launchOptions())
   b.on('disconnected', () => {
@@ -29,6 +51,7 @@ async function launch() {
   let ctx
   try {
     ctx = await b.newContext({ viewport: { width: 1400, height: 900 } })
+    await ctx.route('**/*', blockUnneeded)
   } catch (err) {
     await b.close().catch(() => {})
     throw err
