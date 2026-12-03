@@ -1,5 +1,6 @@
 import 'dotenv/config'
-import { openPage, removePopOverlayers } from '../browser.js'
+import { openPage, removePopOverlayers, getPageMemory } from '../browser.js'
+import { logGameError } from '../errorLog.js'
 
 const URL = process.env.CRASHX_URL || 'https://playbc.fun/game/crashx'
 const STRIP = '.min-w-0 > .crashx-light-tile'
@@ -34,7 +35,7 @@ async function open() {
     try {
       await openHistoryPopup(p)
     } catch (err) {
-      console.warn('CrashX history popup unavailable, hashes will be missing:', err.message)
+      await logGameError(game, 'History popup unavailable, hashes will be missing', err, 'warn')
     }
   } catch (err) {
     await p.close().catch(() => {})
@@ -94,7 +95,7 @@ async function fetchHistory() {
       await openHistoryPopup(page)
       results = await extractRows()
     } catch (err) {
-      console.error('CrashX history popup recovery failed:', err.message)
+      logGameError(game, 'History popup recovery failed', err) // not awaited: keep the poll fast
     }
   }
 
@@ -113,7 +114,7 @@ async function recover() {
   await openHistoryPopup(page)
 }
 
-export default {
+const game = {
   name: 'crashx',
   url: URL,
   collection: 'crashx_games',
@@ -122,5 +123,8 @@ export default {
   isReady,
   open,
   recover,
-  fetchHistory
+  fetchHistory,
+  memory: () => getPageMemory(page)
 }
+
+export default game

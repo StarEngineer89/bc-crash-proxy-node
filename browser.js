@@ -6,8 +6,12 @@ let browser
 let context
 let launching
 
+const TAB_HEAP_LIMIT_MB = 1024
+
 function launchOptions() {
-  const options = { headless: true }
+  // Cap each tab's JS heap so a leaking page crashes its own tab instead of
+  // exhausting the machine's memory (a 4 GB tab once took MongoDB down with it).
+  const options = { headless: true, args: [`--js-flags=--max-old-space-size=${TAB_HEAP_LIMIT_MB}`] }
   if (process.env.PROXY_URL) {
     options.proxy = {
       server: process.env.PROXY_URL,
@@ -82,7 +86,11 @@ let navQueue = Promise.resolve()
 export function openPage(url, label) {
   const run = navQueue.then(async () => {
     const page = await (await getContext()).newPage()
-    page.on('crash', () => console.error(`${label} page crashed`))
+    page.on('crash', () => {
+      console.error(`${label} page crashed`)
+      // A crashed tab never recovers; closing it lets the poll loop reopen it right away.
+      page.close().catch(() => {})
+    })
     try {
       await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 })
     } catch (err) {
@@ -93,6 +101,19 @@ export function openPage(url, label) {
   })
   navQueue = run.catch(() => {})
   return run
+}
+
+// JS heap size and DOM node count of a tab, read through the DevTools protocol.
+export async function getPageMemory(page) {
+  const cdp = await page.context().newCDPSession(page)
+  try {
+    await cdp.send('Performance.enable')
+    const { metrics } = await cdp.send('Performance.getMetrics')
+    const m = Object.fromEntries(metrics.map(x => [x.name, x.value]))
+    return { heapMB: Math.round(m.JSHeapTotalSize / 1048576), nodes: m.Nodes }
+  } finally {
+    await cdp.detach().catch(() => {})
+  }
 }
 
 export async function removePopOverlayers(page) {

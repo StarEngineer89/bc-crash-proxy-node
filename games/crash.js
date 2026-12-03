@@ -1,5 +1,5 @@
 import 'dotenv/config'
-import { openPage, removePopOverlayers } from '../browser.js'
+import { openPage, removePopOverlayers, getPageMemory } from '../browser.js'
 
 const URL = process.env.TARGET_URL || 'https://bc.fun/game/crash'
 const DEBUG_SHOT_INTERVAL_MS = 5 * 60 * 1000
@@ -134,5 +134,6 @@ export default {
   isReady,
   open,
   recover,
-  fetchHistory
+  fetchHistory,
+  memory: () => getPageMemory(page)
 }

@@ -6,6 +6,7 @@ import cors from 'cors'
 import games from './games/index.js'
 import { closeBrowser } from './browser.js'
 import { createPoller, getLatestGames } from './gameService.js'
+import { logGameError } from './errorLog.js'
 import { createWSServer, routeUpgrades } from './wsServer.js'
 import { connectMongo, ensureGameIndexes, closeMongo } from './mongo.js'
 
@@ -18,11 +19,17 @@ const RECOVER_TIMEOUT_MS = 45000
 // A loaded page is never reloaded unless it produces no new games for STALE_AFTER_MS.
 // Before that, failures are handled by repairing the tab in place (no navigation).
 const REPAIR_AFTER_FAILURES = 2
-const REPAIR_AFTER_IDLE_MS = 60 * 1000            // no new game for 1 min => try in-place repair
+const REPAIR_AFTER_IDLE_MS = 300 * 1000           // no new game for 300s => try in-place repair
 const STALE_AFTER_MS = 10 * 60 * 1000             // no new game for 10 min => reload
 // Failed opens back off (5s, 10s, 20s ... 5 min) until the page produces new games.
 const RESTART_BACKOFF_START_MS = 5000
 const RESTART_BACKOFF_MAX_MS = 5 * 60 * 1000
+// Memory watchdog: reload a tab before a leak can exhaust the machine's memory.
+const MEMORY_CHECK_MS = 60 * 1000
+const MEMORY_RELOAD_MB = 600                      // JS heap size that triggers a reload
+const MEMORY_RELOAD_MIN_INTERVAL_MS = 30 * 60 * 1000
+const MEMORY_LOG_MS = 30 * 60 * 1000              // log each tab's memory this often
+const MONGO_RETRY_MS = 10 * 1000
 
 const INIT_LIMIT = 2000
 const BY_DATE_LIMIT = 10000
@@ -39,8 +46,21 @@ process.on('uncaughtException', err => {
 // HTTP + WebSocket
 //-------------------------------------------------
 
-const mongo = await connectMongo()
-for (const game of games) await ensureGameIndexes(game.collection)
+// Wait for MongoDB instead of exiting: every pm2 restart reloads both pages.
+async function connectWithRetry() {
+  for (;;) {
+    try {
+      const db = await connectMongo()
+      for (const game of games) await ensureGameIndexes(game.collection)
+      return db
+    } catch (err) {
+      console.error(`MongoDB unavailable, retrying in ${MONGO_RETRY_MS / 1000}s: ${err.message}`)
+      await new Promise(resolve => setTimeout(resolve, MONGO_RETRY_MS))
+    }
+  }
+}
+
+const mongo = await connectWithRetry()
 
 const app = express()
 app.use(cors({ origin: '*' }))
@@ -108,6 +128,8 @@ server.listen(PORT, () => {
 let shuttingDown = false
 const loops = []
 
+const isDbError = err => /^Mongo/.test(err?.name ?? '')
+
 const withTimeout = (promise, ms, label = 'poll') => {
   let timer
   const timeout = new Promise((_, reject) => {
@@ -123,18 +145,21 @@ function startPollLoop(game, ws) {
   let repairTried = false
   let restartBackoffMs = RESTART_BACKOFF_START_MS
   let nextRestartAllowedAt = 0
+  let lastMemoryCheckAt = 0
+  let lastMemoryLogAt = 0
+  let lastMemoryReloadAt = 0
   let timer
 
   // Last resort: close the tab and navigate again (backs off on repeat).
   async function reopen(reason) {
     if (Date.now() < nextRestartAllowedAt) return
-    console.warn(`[${game.name}] Opening page: ${reason}`)
+    await logGameError(game, 'Opening page', reason, 'warn')
 
     try {
       await game.open()
       failures = 0
     } catch (err) {
-      console.error(`[${game.name}] Open failed:`, err.message)
+      await logGameError(game, 'Open failed', err)
     }
     lastNewGameAt = Date.now()
     repairTried = false
@@ -150,16 +175,44 @@ function startPollLoop(game, ws) {
 
     if (!repairTried && (failures >= REPAIR_AFTER_FAILURES || idleMs > REPAIR_AFTER_IDLE_MS)) {
       repairTried = true
-      console.warn(`[${game.name}] Repairing page in place (failures=${failures}, idle=${Math.round(idleMs / 1000)}s)`)
+      const reason = failures >= REPAIR_AFTER_FAILURES
+        ? `${failures} failed polls in a row`
+        : `no new games for ${Math.round(idleMs / 1000)}s`
+      await logGameError(game, 'Repairing page in place', reason, 'warn')
       try {
         await withTimeout(game.recover(), RECOVER_TIMEOUT_MS, 'repair')
       } catch (err) {
-        console.error(`[${game.name}] Repair failed:`, err.message)
+        await logGameError(game, 'Repair failed', err)
       }
       return
     }
 
     if (idleMs > STALE_AFTER_MS) return reopen('no new games for 10 min (stale page)')
+  }
+
+  async function checkMemory() {
+    const now = Date.now()
+    if (!game.isReady() || now - lastMemoryCheckAt < MEMORY_CHECK_MS) return
+    lastMemoryCheckAt = now
+
+    let mem
+    try {
+      mem = await withTimeout(game.memory(), 10000, 'memory check')
+    } catch (err) {
+      return logGameError(game, 'Memory check failed', err, 'warn')
+    }
+    const usage = `JS heap ${mem.heapMB} MB, DOM nodes ${mem.nodes}`
+
+    if (now - lastMemoryLogAt >= MEMORY_LOG_MS) {
+      lastMemoryLogAt = now
+      console.log(`[${game.name}] Page memory: ${usage}`)
+    }
+
+    if (mem.heapMB >= MEMORY_RELOAD_MB && now - lastMemoryReloadAt >= MEMORY_RELOAD_MIN_INTERVAL_MS) {
+      lastMemoryReloadAt = now
+      nextRestartAllowedAt = 0 // memory beats the failed-open backoff
+      await reopen(`page uses too much memory (${usage})`)
+    }
   }
 
   async function tick() {
@@ -182,11 +235,18 @@ function startPollLoop(game, ws) {
         if (hasNew) ws.broadcast(await getLatestGames(game.collection, 10))
         failures = 0
       } catch (err) {
-        failures++
-        console.error(`[${game.name}] Poll failed (${failures}):`, err.message)
+        if (isDbError(err)) {
+          // The page is fine; don't let a database outage trigger repairs or reloads.
+          lastNewGameAt = Date.now()
+          await logGameError(game, 'Saving failed (MongoDB)', err)
+        } else {
+          failures++
+          await logGameError(game, `Poll failed (${failures})`, err)
+        }
       }
     }
 
+    await checkMemory()
     await maybeRecover()
 
     // Schedule the next run only after this one finishes (no overlapping polls)

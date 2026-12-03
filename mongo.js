@@ -10,8 +10,15 @@ let db
 export async function connectMongo() {
   if (db) return db
 
-  client = new MongoClient(MONGO_URL)
-  await client.connect()
+  // Fail fast when MongoDB is down instead of hanging past the poll timeout.
+  client = new MongoClient(MONGO_URL, { serverSelectionTimeoutMS: 5000 })
+  try {
+    await client.connect()
+  } catch (err) {
+    await client.close().catch(() => {})
+    client = null
+    throw err
+  }
   db = client.db(DB_NAME)
   console.log('🍃 MongoDB connected')
 
